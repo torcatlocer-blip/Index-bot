@@ -1,0 +1,748 @@
+import { useState, useEffect, useRef, useCallback } from “react”;
+
+// ─── CONSTANTS & CONFIG ────────────────────────────────────────────────────
+const POLL_INTERVAL = 15000;
+
+const INITIAL_CONFIG = {
+portfolioBalance: 10000,
+baseRiskPct: 5,
+slippageTolerance: 1.5,
+liquidityFloor: 5000,
+strictLiquidityFloor: 10000,
+lockMinDays: 7,
+rugScoreThreshold: 60,
+top10ConcentrationLimit: 40,
+strictConcentrationLimit: 15,
+feeRatioMin: 0.008,
+strictFeeRatioMin: 0.010,
+botScoreThreshold: 55,
+volToLiqMaxRatio: 20,
+liquidityCapPct: 8,
+stopLossPct: 40,
+phase1TakeProfitMultiplier: 2.0,
+narrativeScoreMin: 40,
+rpcEndpoint: “https://api.mainnet-beta.solana.com”,
+heliusApiKey: “”,
+walletPrivateKey: “”,
+};
+
+// ─── MOCK DATA GENERATORS ─────────────────────────────────────────────────
+function mockTokenScan(address) {
+const rand = (min, max) => Math.random() * (max - min) + min;
+const pick = arr => arr[Math.floor(Math.random() * arr.length)];
+const liquidity = rand(3000, 80000);
+const lockStatus = pick([“LOCKED”, “BURNT”, “UNLOCKED”]);
+const lockDays = rand(1, 60);
+const rugScore = rand(0, 90);
+const mintAuth = Math.random() < 0.15;
+const freezeAuth = Math.random() < 0.10;
+const top10Current = rand(5, 55);
+const top10Launch = rand(top10Current - 10, top10Current + 20);
+const holderDelta = Math.floor(rand(-20, 150));
+const tokenAgeMinutes = rand(10, 480);
+const feeRatio = rand(0.003, 0.025);
+const botScore = rand(0, 100);
+const volToLiq = rand(1, 35);
+const categoryScore = pick([0, 20, 60, 90]);
+const organicSpread = rand(0, 100);
+const marketContext = rand(0, 100);
+const narrativeScore = (categoryScore * 0.40 + organicSpread * 0.40 + marketContext * 0.20);
+
+return {
+address,
+name: `TOKEN_${address.slice(0, 6).toUpperCase()}`,
+symbol: address.slice(0, 4).toUpperCase(),
+liquidity,
+lockStatus,
+lockDays,
+rugScore,
+mintAuth,
+freezeAuth,
+top10Current,
+top10Launch,
+concentrationDelta: top10Launch - top10Current,
+holderDelta,
+tokenAgeMinutes,
+feeRatio,
+botScore,
+volToLiq,
+categoryScore,
+organicSpread,
+marketContext,
+narrativeScore,
+price: rand(0.000001, 0.001),
+volume24h: rand(5000, 500000),
+deployerWallet: `wallet_${Math.random().toString(36).slice(2, 8)}`,
+scannedAt: Date.now(),
+};
+}
+
+// ─── STRATEGY ENGINE ──────────────────────────────────────────────────────
+function runStrategy(token, config, botMode, blacklistedWallets) {
+const checks = [];
+let pass = true;
+let rejectReason = null;
+
+const fail = (check, reason) => {
+checks.push({ check, result: “REJECT”, reason });
+if (pass) { pass = false; rejectReason = reason; }
+};
+const ok = (check, reason) => checks.push({ check, result: “PASS”, reason });
+const warn = (check, reason) => checks.push({ check, result: “WARN”, reason });
+
+// ─ LAYER 1 ─
+const liqFloor = botMode === “STRICT” ? config.strictLiquidityFloor : config.liquidityFloor;
+if (token.liquidity < liqFloor)
+fail(“L1: Liquidity Floor”, `$${token.liquidity.toFixed(0)} below $${liqFloor}`);
+else ok(“L1: Liquidity Floor”, `$${token.liquidity.toFixed(0)} ✓`);
+
+if (token.lockStatus === “UNLOCKED”)
+fail(“L1: Lock Status”, “Rug vector open — unlocked LP”);
+else if (token.lockStatus === “LOCKED” && token.lockDays < config.lockMinDays)
+fail(“L1: Lock Status”, `Lock only ${token.lockDays.toFixed(0)}d — too short`);
+else ok(“L1: Lock Status”, `${token.lockStatus} (${token.lockDays.toFixed(0)}d)`);
+
+if (blacklistedWallets.has(token.deployerWallet))
+fail(“L1: Deployer”, “Wallet in blacklist DB”);
+else if (token.rugScore >= config.rugScoreThreshold) {
+fail(“L1: Deployer Forensics”, `Rug score ${token.rugScore.toFixed(0)} ≥ ${config.rugScoreThreshold}`);
+} else ok(“L1: Deployer Forensics”, `Rug score ${token.rugScore.toFixed(0)} — clean`);
+
+if (token.mintAuth)
+fail(“L1: Contract Perms”, “Mint authority ENABLED — infinite supply risk”);
+else if (token.freezeAuth)
+fail(“L1: Contract Perms”, “Freeze authority ACTIVE — wallet freeze risk”);
+else ok(“L1: Contract Perms”, “Mint/Freeze revoked ✓”);
+
+if (!pass) return { pass: false, rejectReason, checks, narrativeSignal: null, positionSize: 0 };
+
+// ─ LAYER 2 ─
+const concLimit = botMode === “STRICT” ? config.strictConcentrationLimit : config.top10ConcentrationLimit;
+if (token.top10Current > concLimit)
+fail(“L2: Concentration”, `Top10 = ${token.top10Current.toFixed(1)}% > ${concLimit}%`);
+else if (token.top10Current > 20 && token.concentrationDelta <= 0)
+fail(“L2: Concentration”, `${token.top10Current.toFixed(1)}% not improving — δ=${token.concentrationDelta.toFixed(1)}%`);
+else ok(“L2: Concentration”, `${token.top10Current.toFixed(1)}% (δ=${token.concentrationDelta.toFixed(1)}%)`);
+
+if (token.holderDelta < 0)
+fail(“L2: Holder Growth”, `Holders contracting (${token.holderDelta}/hr)`);
+else if (token.holderDelta === 0 && token.tokenAgeMinutes > 180)
+fail(“L2: Holder Growth”, “Stagnant — no new buyers in 3h”);
+else ok(“L2: Holder Growth”, `+${token.holderDelta} holders/hr`);
+
+if (token.tokenAgeMinutes >= 120) {
+const feeMin = botMode === “STRICT” ? config.strictFeeRatioMin : config.feeRatioMin;
+if (token.feeRatio < feeMin)
+fail(“L2: Volume Auth”, `Fee ratio ${(token.feeRatio * 100).toFixed(2)}% — farmed volume`);
+else if (token.feeRatio > 0.015)
+warn(“L2: Volume Auth”, `Fee ratio ${(token.feeRatio * 100).toFixed(2)}% — unusual, flag`);
+else ok(“L2: Volume Auth”, `Fee ratio ${(token.feeRatio * 100).toFixed(2)}% ✓`);
+} else {
+ok(“L2: Volume Auth”, `Token <2h old — fee check skipped`);
+}
+
+if (token.botScore > config.botScoreThreshold)
+fail(“L2: Bot Detection”, `Bot score ${token.botScore.toFixed(0)} — snipe pattern`);
+else ok(“L2: Bot Detection”, `Bot score ${token.botScore.toFixed(0)} — clean`);
+
+if (token.volToLiq > config.volToLiqMaxRatio)
+fail(“L2: Vol/Liq Sanity”, `${token.volToLiq.toFixed(1)}x > ${config.volToLiqMaxRatio}x — artificial inflation`);
+else ok(“L2: Vol/Liq Sanity”, `Vol/Liq ${token.volToLiq.toFixed(1)}x ✓`);
+
+if (!pass) return { pass: false, rejectReason, checks, narrativeSignal: null, positionSize: 0 };
+
+// ─ LAYER 3 ─
+const ns = token.narrativeScore;
+let narrativeSignal = “NO_SIGNAL”;
+if (ns >= 65) narrativeSignal = “STRONG”;
+else if (ns >= 40) narrativeSignal = “WEAK”;
+ok(“L3: Narrative Score”, `${ns.toFixed(1)} → ${narrativeSignal}`);
+
+if (narrativeSignal === “NO_SIGNAL”)
+return { pass: false, rejectReason: `Narrative score ${ns.toFixed(1)} < 40`, checks, narrativeSignal, positionSize: 0 };
+
+// ─ POSITION SIZING ─
+let riskPct = config.baseRiskPct / 100;
+if (narrativeSignal === “STRONG”) riskPct = Math.min(riskPct * 1.5, 0.10);
+if (narrativeSignal === “WEAK”) riskPct = Math.max(riskPct * 0.6, 0.03);
+if (botMode === “STRICT”) riskPct = Math.max(riskPct, 0.03);
+if (botMode === “RECOVERY”) riskPct = 0.04;
+
+const liquidityCap = token.liquidity * (config.liquidityCapPct / 100);
+const portfolioAlloc = config.portfolioBalance * riskPct;
+const positionSize = Math.min(portfolioAlloc, liquidityCap);
+
+return { pass: true, rejectReason: null, checks, narrativeSignal, positionSize, riskPct };
+}
+
+// ─── COMPONENTS ───────────────────────────────────────────────────────────
+const STATUS_COLOR = { PASS: “#22c55e”, REJECT: “#ef4444”, WARN: “#f59e0b”, SKIP: “#6b7280” };
+const SIGNAL_COLOR = { STRONG: “#22c55e”, WEAK: “#f59e0b”, NO_SIGNAL: “#6b7280” };
+const MODE_COLOR = { NORMAL: “#22c55e”, STRICT: “#ef4444”, RECOVERY: “#f59e0b” };
+
+function Badge({ label, color, small }) {
+return (
+<span style={{
+display: “inline-flex”, alignItems: “center”, padding: small ? “2px 7px” : “3px 10px”,
+borderRadius: 99, fontSize: small ? 10 : 11, fontWeight: 700, letterSpacing: “0.5px”,
+background: color + “22”, color, border: `1px solid ${color}44`,
+fontFamily: “‘JetBrains Mono’, monospace”,
+}}>{label}</span>
+);
+}
+
+function StatCard({ label, value, sub, accent }) {
+return (
+<div style={{
+background: “#0f0f0f”, border: “1px solid #1e1e1e”, borderRadius: 12,
+padding: “14px 16px”, flex: 1, minWidth: 0,
+}}>
+<div style={{ fontSize: 10, color: “#555”, letterSpacing: “1px”, textTransform: “uppercase”, fontWeight: 600 }}>{label}</div>
+<div style={{ fontSize: 22, fontWeight: 800, color: accent || “#fff”, marginTop: 4, fontFamily: “‘JetBrains Mono’, monospace”, letterSpacing: “-0.5px” }}>{value}</div>
+{sub && <div style={{ fontSize: 11, color: “#444”, marginTop: 2 }}>{sub}</div>}
+</div>
+);
+}
+
+function LayerCheckRow({ check }) {
+const color = STATUS_COLOR[check.result] || “#6b7280”;
+return (
+<div style={{ display: “flex”, alignItems: “center”, gap: 10, padding: “5px 0”, borderBottom: “1px solid #111” }}>
+<span style={{ fontSize: 10, color, fontWeight: 700, width: 40, fontFamily: “monospace” }}>{check.result}</span>
+<span style={{ fontSize: 12, color: “#aaa”, flex: 1 }}>{check.check}</span>
+<span style={{ fontSize: 11, color: “#555”, textAlign: “right”, maxWidth: 180 }}>{check.reason}</span>
+</div>
+);
+}
+
+function TradeCard({ trade, onClose }) {
+const pnlColor = trade.pnl >= 0 ? “#22c55e” : “#ef4444”;
+const phaseLabel = trade.phase === 1 ? “CAPITAL RECOVERY” : trade.phase === 2 ? “RIDING PEAK” : “CLOSED”;
+return (
+<div style={{
+background: “#0a0a0a”, border: “1px solid #1e1e1e”, borderRadius: 14,
+padding: “14px 16px”, marginBottom: 10,
+}}>
+<div style={{ display: “flex”, justifyContent: “space-between”, alignItems: “flex-start”, marginBottom: 8 }}>
+<div>
+<div style={{ fontWeight: 800, fontSize: 14, color: “#fff”, fontFamily: “‘JetBrains Mono’, monospace” }}>{trade.symbol}</div>
+<div style={{ fontSize: 10, color: “#444”, marginTop: 2 }}>{trade.address.slice(0, 14)}…</div>
+</div>
+<div style={{ display: “flex”, gap: 6, alignItems: “center” }}>
+<Badge label={phaseLabel} color={trade.phase === 2 ? “#22c55e” : trade.phase === 0 ? “#6b7280” : “#f59e0b”} small />
+{trade.signal && <Badge label={trade.signal} color={SIGNAL_COLOR[trade.signal]} small />}
+</div>
+</div>
+<div style={{ display: “flex”, gap: 8, flexWrap: “wrap” }}>
+<div style={{ fontSize: 11, color: “#555” }}>Entry: <span style={{ color: “#aaa” }}>${trade.entryPrice?.toFixed(8)}</span></div>
+<div style={{ fontSize: 11, color: “#555” }}>Current: <span style={{ color: “#aaa” }}>${trade.currentPrice?.toFixed(8)}</span></div>
+<div style={{ fontSize: 11, color: “#555” }}>Size: <span style={{ color: “#aaa” }}>${trade.positionSize?.toFixed(2)}</span></div>
+<div style={{ fontSize: 11, color: pnlColor }}>PnL: {trade.pnl >= 0 ? “+” : “”}{trade.pnl?.toFixed(2)}%</div>
+</div>
+{trade.phase === 0 && (
+<div style={{ marginTop: 8, fontSize: 10, color: “#444” }}>
+Exit: {trade.exitReason} · Hold: {Math.floor((Date.now() - trade.entryTime) / 60000)}min
+</div>
+)}
+</div>
+);
+}
+
+function ScanLog({ log }) {
+return (
+<div style={{
+display: “flex”, alignItems: “center”, gap: 8, padding: “6px 10px”,
+borderBottom: “1px solid #0e0e0e”,
+}}>
+<span style={{ fontSize: 10, color: “#333”, fontFamily: “monospace”, whiteSpace: “nowrap” }}>
+{new Date(log.time).toLocaleTimeString()}
+</span>
+<Badge label={log.result} color={log.result === “BOUGHT” ? “#22c55e” : log.result === “SKIP” ? “#6b7280” : “#ef4444”} small />
+<span style={{ fontSize: 11, color: “#555”, fontFamily: “monospace” }}>{log.address?.slice(0, 12)}…</span>
+<span style={{ fontSize: 11, color: “#333”, flex: 1, textAlign: “right” }}>{log.reason}</span>
+</div>
+);
+}
+
+// ─── MAIN APP ──────────────────────────────────────────────────────────────
+export default function RexTradingApp() {
+const [tab, setTab] = useState(“dashboard”);
+const [botRunning, setBotRunning] = useState(false);
+const [botMode, setBotMode] = useState(“NORMAL”); // NORMAL | STRICT | RECOVERY
+const [config, setConfig] = useState(INITIAL_CONFIG);
+const [scanLogs, setScanLogs] = useState([]);
+const [activeTrades, setActiveTrades] = useState([]);
+const [closedTrades, setClosedTrades] = useState([]);
+const [consecutiveLosses, setConsecutiveLosses] = useState(0);
+const [consecutiveWins, setConsecutiveWins] = useState(0);
+const [blacklistedWallets] = useState(new Set());
+const [scanningAddress, setScanningAddress] = useState(””);
+const [manualAddress, setManualAddress] = useState(””);
+const [manualResult, setManualResult] = useState(null);
+const [lastScanResult, setLastScanResult] = useState(null);
+const intervalRef = useRef(null);
+const configRef = useRef(config);
+configRef.current = config;
+
+// Stats
+const totalTrades = closedTrades.length;
+const wins = closedTrades.filter(t => t.pnl > 0).length;
+const winRate = totalTrades ? ((wins / totalTrades) * 100).toFixed(1) : “—”;
+const totalPnl = closedTrades.reduce((s, t) => s + (t.pnl || 0), 0);
+const openPositionValue = activeTrades.reduce((s, t) => s + (t.positionSize || 0), 0);
+
+// Simulate price movement every 15s
+useEffect(() => {
+if (!botRunning) return;
+const priceTimer = setInterval(() => {
+setActiveTrades(prev => prev.map(trade => {
+const mult = 0.8 + Math.random() * 0.6; // ±30% swing
+const newPrice = trade.currentPrice * mult;
+const pnl = ((newPrice - trade.entryPrice) / trade.entryPrice) * 100;
+
+```
+    // Phase 1 stop-loss
+    if (trade.phase === 1 && pnl <= -40) {
+      setClosedTrades(ct => [...ct, { ...trade, currentPrice: newPrice, pnl, phase: 0, exitReason: "Stop-loss -40%" }]);
+      setConsecutiveLosses(l => l + 1);
+      setConsecutiveWins(0);
+      return null;
+    }
+    // Phase 1 take profit at 2x
+    if (trade.phase === 1 && newPrice >= trade.entryPrice * 2) {
+      return { ...trade, currentPrice: newPrice, pnl, phase: 2, halfSold: true };
+    }
+    // Phase 2 exit signals (simplified)
+    if (trade.phase === 2) {
+      const signals = 0 + (Math.random() < 0.1 ? 1 : 0) + (Math.random() < 0.1 ? 1 : 0);
+      if (signals >= 2 || pnl <= -60) {
+        setClosedTrades(ct => [...ct, { ...trade, currentPrice: newPrice, pnl, phase: 0, exitReason: "Narrative peak signals" }]);
+        if (pnl > 0) { setConsecutiveWins(w => w + 1); setConsecutiveLosses(0); }
+        else { setConsecutiveLosses(l => l + 1); setConsecutiveWins(0); }
+        return null;
+      }
+    }
+    return { ...trade, currentPrice: newPrice, pnl };
+  }).filter(Boolean));
+}, POLL_INTERVAL);
+return () => clearInterval(priceTimer);
+```
+
+}, [botRunning]);
+
+// Auto-escalate mode based on losses
+useEffect(() => {
+if (consecutiveLosses >= 3) setBotMode(“STRICT”);
+if (consecutiveWins >= 1 && botMode === “STRICT”) setBotMode(“RECOVERY”);
+if (consecutiveWins >= 2 && botMode === “RECOVERY”) setBotMode(“NORMAL”);
+}, [consecutiveLosses, consecutiveWins]);
+
+// Main bot scan loop
+const runScan = useCallback(() => {
+const address = `sol${Math.random().toString(36).slice(2, 16)}pump`;
+setScanningAddress(address);
+const token = mockTokenScan(address);
+const result = runStrategy(token, configRef.current, botMode, blacklistedWallets);
+
+```
+const logEntry = {
+  time: Date.now(), address,
+  result: result.pass ? "BOUGHT" : "REJECT",
+  reason: result.pass
+    ? `${result.narrativeSignal} — $${result.positionSize?.toFixed(2)}`
+    : result.rejectReason,
+};
+setScanLogs(l => [logEntry, ...l].slice(0, 100));
+setLastScanResult({ token, result });
+
+if (result.pass) {
+  const trade = {
+    id: Date.now(), address, symbol: token.symbol, name: token.name,
+    entryPrice: token.price, currentPrice: token.price,
+    positionSize: result.positionSize, signal: result.narrativeSignal,
+    phase: 1, pnl: 0, entryTime: Date.now(),
+  };
+  setActiveTrades(t => [...t, trade]);
+}
+
+if (token.rugScore >= configRef.current.rugScoreThreshold) {
+  blacklistedWallets.add(token.deployerWallet);
+}
+```
+
+}, [botMode, blacklistedWallets]);
+
+useEffect(() => {
+if (botRunning) {
+runScan();
+intervalRef.current = setInterval(runScan, POLL_INTERVAL);
+} else {
+clearInterval(intervalRef.current);
+setScanningAddress(””);
+}
+return () => clearInterval(intervalRef.current);
+}, [botRunning, runScan]);
+
+// Manual scan
+const handleManualScan = () => {
+if (!manualAddress.trim()) return;
+const token = mockTokenScan(manualAddress.trim());
+const result = runStrategy(token, config, botMode, blacklistedWallets);
+setManualResult({ token, result });
+};
+
+// Config update
+const updateConfig = (key, val) => {
+setConfig(c => ({ …c, [key]: isNaN(val) ? val : Number(val) }));
+};
+
+// ── TABS ──
+const tabs = [
+{ id: “dashboard”, label: “Dashboard” },
+{ id: “scanner”, label: “Scanner” },
+{ id: “trades”, label: “Trades” },
+{ id: “settings”, label: “Settings” },
+];
+
+const panelStyle = {
+background: “#080808”, minHeight: “100vh”, color: “#fff”,
+fontFamily: “‘JetBrains Mono’, ‘Fira Mono’, monospace”,
+maxWidth: 520, margin: “0 auto”, paddingBottom: 80,
+};
+
+return (
+<div style={panelStyle}>
+<style>{`@import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700;800&display=swap'); * { box-sizing: border-box; margin: 0; padding: 0; } ::-webkit-scrollbar { width: 4px; } ::-webkit-scrollbar-thumb { background: #222; } input, select { font-family: inherit; } input[type=range] { accent-color: #22c55e; } @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.4} } @keyframes fadeIn { from{opacity:0;transform:translateY(6px)} to{opacity:1;transform:none} } .fade-in { animation: fadeIn 0.3s ease; }`}</style>
+
+```
+  {/* Header */}
+  <div style={{ padding: "20px 16px 12px", borderBottom: "1px solid #111", position: "sticky", top: 0, background: "#080808", zIndex: 100 }}>
+    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+      <div>
+        <div style={{ fontSize: 18, fontWeight: 800, color: "#fff", letterSpacing: "-0.5px" }}>
+          ◈ REX
+          <span style={{ fontSize: 10, color: "#444", fontWeight: 400, marginLeft: 8 }}>AUTO-TRADER v1.0</span>
+        </div>
+        <div style={{ fontSize: 10, color: "#333", marginTop: 1 }}>Solana Memecoin Strategy Engine</div>
+      </div>
+      <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+        <Badge label={botMode} color={MODE_COLOR[botMode]} />
+        <button
+          onClick={() => setBotRunning(r => !r)}
+          style={{
+            padding: "7px 14px", borderRadius: 8, border: "none", cursor: "pointer",
+            background: botRunning ? "#ef444422" : "#22c55e22",
+            color: botRunning ? "#ef4444" : "#22c55e",
+            fontWeight: 700, fontSize: 12, fontFamily: "inherit",
+            border: `1px solid ${botRunning ? "#ef444444" : "#22c55e44"}`,
+          }}
+        >{botRunning ? "■ STOP" : "▶ START"}</button>
+      </div>
+    </div>
+
+    {botRunning && (
+      <div style={{ marginTop: 8, display: "flex", alignItems: "center", gap: 6 }}>
+        <span style={{ width: 6, height: 6, borderRadius: "50%", background: "#22c55e", display: "inline-block", animation: "pulse 1.5s infinite" }} />
+        <span style={{ fontSize: 10, color: "#22c55e" }}>
+          SCANNING {scanningAddress ? `${scanningAddress.slice(0, 18)}…` : "…"}
+        </span>
+      </div>
+    )}
+  </div>
+
+  {/* Tab Nav */}
+  <div style={{ display: "flex", borderBottom: "1px solid #111", background: "#080808", position: "sticky", top: botRunning ? 80 : 68, zIndex: 99 }}>
+    {tabs.map(t => (
+      <button key={t.id} onClick={() => setTab(t.id)} style={{
+        flex: 1, padding: "10px 0", border: "none", background: "none", cursor: "pointer",
+        fontSize: 11, fontWeight: 700, fontFamily: "inherit", letterSpacing: "0.5px",
+        color: tab === t.id ? "#22c55e" : "#333",
+        borderBottom: tab === t.id ? "2px solid #22c55e" : "2px solid transparent",
+        transition: "all 0.15s",
+      }}>{t.label.toUpperCase()}</button>
+    ))}
+  </div>
+
+  {/* ── DASHBOARD ── */}
+  {tab === "dashboard" && (
+    <div style={{ padding: 16 }} className="fade-in">
+      {/* Stats Row */}
+      <div style={{ display: "flex", gap: 8, marginBottom: 12 }}>
+        <StatCard label="Portfolio" value={`$${config.portfolioBalance.toLocaleString()}`} sub="Available" />
+        <StatCard label="Open Pos." value={`$${openPositionValue.toFixed(0)}`} sub={`${activeTrades.length} trades`} accent="#f59e0b" />
+      </div>
+      <div style={{ display: "flex", gap: 8, marginBottom: 20 }}>
+        <StatCard label="Win Rate" value={`${winRate}%`} sub={`${wins}/${totalTrades} trades`} accent="#22c55e" />
+        <StatCard label="Total PnL" value={`${totalPnl >= 0 ? "+" : ""}${totalPnl.toFixed(1)}%`} sub="All closed trades" accent={totalPnl >= 0 ? "#22c55e" : "#ef4444"} />
+      </div>
+
+      {/* Mode Explainer */}
+      <div style={{ background: "#0f0f0f", border: "1px solid #1a1a1a", borderRadius: 12, padding: 14, marginBottom: 16 }}>
+        <div style={{ fontSize: 10, color: "#444", letterSpacing: "1px", textTransform: "uppercase", marginBottom: 8, fontWeight: 700 }}>Bot Mode</div>
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+          {["NORMAL", "RECOVERY", "STRICT"].map(m => (
+            <div key={m} style={{
+              flex: 1, padding: "8px 10px", borderRadius: 8,
+              border: `1px solid ${botMode === m ? MODE_COLOR[m] + "66" : "#1a1a1a"}`,
+              background: botMode === m ? MODE_COLOR[m] + "11" : "transparent",
+            }}>
+              <div style={{ fontSize: 10, fontWeight: 800, color: MODE_COLOR[m] }}>{m}</div>
+              <div style={{ fontSize: 9, color: "#444", marginTop: 3 }}>
+                {m === "NORMAL" && "Standard filters & sizing"}
+                {m === "RECOVERY" && "4% size, mid thresholds"}
+                {m === "STRICT" && "3% floor, tight filters"}
+              </div>
+            </div>
+          ))}
+        </div>
+        <div style={{ marginTop: 10, display: "flex", gap: 16 }}>
+          <div style={{ fontSize: 10, color: "#555" }}>Losses: <span style={{ color: consecutiveLosses >= 3 ? "#ef4444" : "#aaa" }}>{consecutiveLosses}</span></div>
+          <div style={{ fontSize: 10, color: "#555" }}>Wins: <span style={{ color: consecutiveWins > 0 ? "#22c55e" : "#aaa" }}>{consecutiveWins}</span></div>
+          <div style={{ fontSize: 10, color: "#555" }}>Blacklisted: <span style={{ color: "#aaa" }}>{blacklistedWallets.size} wallets</span></div>
+        </div>
+      </div>
+
+      {/* Last Scan */}
+      {lastScanResult && (
+        <div style={{ background: "#0f0f0f", border: "1px solid #1a1a1a", borderRadius: 12, padding: 14, marginBottom: 16 }}>
+          <div style={{ fontSize: 10, color: "#444", letterSpacing: "1px", textTransform: "uppercase", marginBottom: 10, fontWeight: 700 }}>Last Scan Result</div>
+          <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 8 }}>
+            <span style={{ fontWeight: 700, fontSize: 13, color: "#fff" }}>{lastScanResult.token.symbol}</span>
+            <Badge
+              label={lastScanResult.result.pass ? "BOUGHT" : "REJECTED"}
+              color={lastScanResult.result.pass ? "#22c55e" : "#ef4444"}
+            />
+          </div>
+          <div style={{ maxHeight: 200, overflowY: "auto" }}>
+            {lastScanResult.result.checks.map((c, i) => <LayerCheckRow key={i} check={c} />)}
+          </div>
+          {!lastScanResult.result.pass && (
+            <div style={{ marginTop: 8, fontSize: 11, color: "#ef4444" }}>↳ {lastScanResult.result.rejectReason}</div>
+          )}
+          {lastScanResult.result.pass && (
+            <div style={{ marginTop: 8, fontSize: 11, color: "#22c55e" }}>
+              ↳ Position: ${lastScanResult.result.positionSize?.toFixed(2)} · {lastScanResult.result.narrativeSignal} signal
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Scan Log */}
+      <div style={{ background: "#0a0a0a", border: "1px solid #111", borderRadius: 12, overflow: "hidden" }}>
+        <div style={{ padding: "10px 14px", borderBottom: "1px solid #111", fontSize: 10, color: "#444", letterSpacing: "1px", textTransform: "uppercase", fontWeight: 700 }}>
+          Scan Log ({scanLogs.length})
+        </div>
+        <div style={{ maxHeight: 240, overflowY: "auto" }}>
+          {scanLogs.length === 0
+            ? <div style={{ padding: 20, textAlign: "center", fontSize: 11, color: "#2a2a2a" }}>No scans yet — start the bot</div>
+            : scanLogs.map((l, i) => <ScanLog key={i} log={l} />)
+          }
+        </div>
+      </div>
+    </div>
+  )}
+
+  {/* ── SCANNER ── */}
+  {tab === "scanner" && (
+    <div style={{ padding: 16 }} className="fade-in">
+      <div style={{ fontSize: 11, color: "#555", marginBottom: 16 }}>
+        Paste any Solana contract address to run all 3 strategy layers manually.
+      </div>
+      <div style={{ display: "flex", gap: 8, marginBottom: 16 }}>
+        <input
+          value={manualAddress}
+          onChange={e => setManualAddress(e.target.value)}
+          placeholder="Enter contract address…"
+          style={{
+            flex: 1, padding: "10px 12px", borderRadius: 8,
+            background: "#0f0f0f", border: "1px solid #1e1e1e",
+            color: "#fff", fontSize: 12, outline: "none",
+          }}
+        />
+        <button
+          onClick={handleManualScan}
+          style={{
+            padding: "10px 16px", borderRadius: 8, border: "1px solid #22c55e44",
+            background: "#22c55e22", color: "#22c55e", fontWeight: 700,
+            fontSize: 12, cursor: "pointer", fontFamily: "inherit", whiteSpace: "nowrap",
+          }}
+        >SCAN ◈</button>
+      </div>
+
+      {manualResult && (
+        <div className="fade-in">
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+            <div>
+              <div style={{ fontWeight: 800, fontSize: 16, color: "#fff" }}>{manualResult.token.symbol}</div>
+              <div style={{ fontSize: 10, color: "#444" }}>{manualResult.token.address.slice(0, 24)}…</div>
+            </div>
+            <Badge
+              label={manualResult.result.pass ? "✓ PASS" : "✕ REJECT"}
+              color={manualResult.result.pass ? "#22c55e" : "#ef4444"}
+            />
+          </div>
+
+          {/* Token Details */}
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6, marginBottom: 14 }}>
+            {[
+              ["Liquidity", `$${manualResult.token.liquidity.toFixed(0)}`],
+              ["Lock Status", manualResult.token.lockStatus],
+              ["Rug Score", manualResult.token.rugScore.toFixed(0)],
+              ["Top10 Holders", `${manualResult.token.top10Current.toFixed(1)}%`],
+              ["Fee Ratio", `${(manualResult.token.feeRatio * 100).toFixed(2)}%`],
+              ["Bot Score", manualResult.token.botScore.toFixed(0)],
+              ["Vol/Liq", `${manualResult.token.volToLiq.toFixed(1)}x`],
+              ["Narrative", manualResult.token.narrativeScore.toFixed(1)],
+            ].map(([k, v]) => (
+              <div key={k} style={{ background: "#0f0f0f", borderRadius: 8, padding: "8px 10px", border: "1px solid #1a1a1a" }}>
+                <div style={{ fontSize: 9, color: "#444", textTransform: "uppercase", letterSpacing: "0.5px" }}>{k}</div>
+                <div style={{ fontSize: 13, fontWeight: 700, color: "#fff", marginTop: 2 }}>{v}</div>
+              </div>
+            ))}
+          </div>
+
+          {/* Check Results */}
+          <div style={{ background: "#0a0a0a", border: "1px solid #111", borderRadius: 12, overflow: "hidden" }}>
+            <div style={{ padding: "10px 14px", borderBottom: "1px solid #111", fontSize: 10, color: "#444", letterSpacing: "1px", textTransform: "uppercase", fontWeight: 700 }}>
+              Layer-by-Layer Results
+            </div>
+            <div style={{ padding: "4px 12px" }}>
+              {manualResult.result.checks.map((c, i) => <LayerCheckRow key={i} check={c} />)}
+            </div>
+          </div>
+
+          {manualResult.result.pass && (
+            <div style={{ marginTop: 12, background: "#22c55e11", border: "1px solid #22c55e33", borderRadius: 10, padding: 12 }}>
+              <div style={{ fontSize: 11, color: "#22c55e", fontWeight: 700 }}>✓ TRADE APPROVED</div>
+              <div style={{ fontSize: 11, color: "#555", marginTop: 4 }}>Signal: {manualResult.result.narrativeSignal}</div>
+              <div style={{ fontSize: 11, color: "#555" }}>Position size: <span style={{ color: "#22c55e" }}>${manualResult.result.positionSize?.toFixed(2)}</span></div>
+              <div style={{ fontSize: 11, color: "#555" }}>Risk: {((manualResult.result.riskPct || 0) * 100).toFixed(1)}% of portfolio</div>
+            </div>
+          )}
+
+          {!manualResult.result.pass && (
+            <div style={{ marginTop: 12, background: "#ef444411", border: "1px solid #ef444433", borderRadius: 10, padding: 12 }}>
+              <div style={{ fontSize: 11, color: "#ef4444", fontWeight: 700 }}>✕ REJECTED</div>
+              <div style={{ fontSize: 11, color: "#555", marginTop: 4 }}>{manualResult.result.rejectReason}</div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  )}
+
+  {/* ── TRADES ── */}
+  {tab === "trades" && (
+    <div style={{ padding: 16 }} className="fade-in">
+      <div style={{ fontSize: 11, color: "#555", marginBottom: 14 }}>
+        ACTIVE <span style={{ color: "#22c55e", fontWeight: 700 }}>{activeTrades.length}</span>
+        {"  ·  "}CLOSED <span style={{ color: "#aaa", fontWeight: 700 }}>{closedTrades.length}</span>
+      </div>
+
+      {activeTrades.length === 0 && closedTrades.length === 0 && (
+        <div style={{ textAlign: "center", padding: "48px 0", color: "#2a2a2a", fontSize: 12 }}>
+          No trades yet — start the bot or run a manual scan
+        </div>
+      )}
+
+      {activeTrades.map(t => <TradeCard key={t.id} trade={t} />)}
+
+      {closedTrades.length > 0 && (
+        <>
+          <div style={{ fontSize: 10, color: "#333", letterSpacing: "1px", textTransform: "uppercase", marginBottom: 8, marginTop: 16, fontWeight: 700 }}>Closed Trades</div>
+          {[...closedTrades].reverse().map(t => <TradeCard key={t.id} trade={t} />)}
+        </>
+      )}
+    </div>
+  )}
+
+  {/* ── SETTINGS ── */}
+  {tab === "settings" && (
+    <div style={{ padding: 16 }} className="fade-in">
+      <div style={{ fontSize: 11, color: "#555", marginBottom: 16 }}>
+        Configure strategy parameters. Changes apply to the next scan cycle.
+      </div>
+
+      {/* API Keys */}
+      <div style={{ background: "#0f0f0f", border: "1px solid #1e1e1e", borderRadius: 12, padding: 14, marginBottom: 12 }}>
+        <div style={{ fontSize: 10, color: "#444", letterSpacing: "1px", textTransform: "uppercase", marginBottom: 12, fontWeight: 700 }}>API Config</div>
+        {[
+          ["heliusApiKey", "Helius API Key", "text", "Enter your Helius API key"],
+          ["walletPrivateKey", "Wallet Private Key", "password", "Solana wallet private key (base58)"],
+          ["rpcEndpoint", "RPC Endpoint", "text", "https://api.mainnet-beta.solana.com"],
+        ].map(([key, label, type, placeholder]) => (
+          <div key={key} style={{ marginBottom: 10 }}>
+            <div style={{ fontSize: 10, color: "#555", marginBottom: 4 }}>{label}</div>
+            <input
+              type={type}
+              value={config[key]}
+              onChange={e => updateConfig(key, e.target.value)}
+              placeholder={placeholder}
+              style={{
+                width: "100%", padding: "9px 10px", borderRadius: 7,
+                background: "#0a0a0a", border: "1px solid #1a1a1a",
+                color: "#fff", fontSize: 11, outline: "none",
+              }}
+            />
+          </div>
+        ))}
+      </div>
+
+      {/* Risk Settings */}
+      <div style={{ background: "#0f0f0f", border: "1px solid #1e1e1e", borderRadius: 12, padding: 14, marginBottom: 12 }}>
+        <div style={{ fontSize: 10, color: "#444", letterSpacing: "1px", textTransform: "uppercase", marginBottom: 12, fontWeight: 700 }}>Risk & Sizing</div>
+        {[
+          ["portfolioBalance", "Portfolio Balance ($)", 100, 100000, 100],
+          ["baseRiskPct", "Base Risk % per Trade", 1, 20, 0.5],
+          ["liquidityCapPct", "Liquidity Cap % (max 8% of pool)", 1, 20, 1],
+          ["stopLossPct", "Stop-Loss % (Phase 1)", 10, 60, 5],
+        ].map(([key, label, min, max, step]) => (
+          <div key={key} style={{ marginBottom: 14 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
+              <span style={{ fontSize: 10, color: "#555" }}>{label}</span>
+              <span style={{ fontSize: 11, color: "#aaa", fontWeight: 700 }}>{config[key]}</span>
+            </div>
+            <input type="range" min={min} max={max} step={step} value={config[key]}
+              onChange={e => updateConfig(key, e.target.value)} style={{ width: "100%" }} />
+          </div>
+        ))}
+      </div>
+
+      {/* Filter Thresholds */}
+      <div style={{ background: "#0f0f0f", border: "1px solid #1e1e1e", borderRadius: 12, padding: 14, marginBottom: 12 }}>
+        <div style={{ fontSize: 10, color: "#444", letterSpacing: "1px", textTransform: "uppercase", marginBottom: 12, fontWeight: 700 }}>Filter Thresholds</div>
+        {[
+          ["liquidityFloor", "Liquidity Floor ($)", 1000, 20000, 500],
+          ["rugScoreThreshold", "Rug Score Threshold", 30, 100, 5],
+          ["top10ConcentrationLimit", "Top10 Concentration Limit (%)", 10, 60, 5],
+          ["botScoreThreshold", "Bot Score Threshold", 30, 100, 5],
+          ["volToLiqMaxRatio", "Max Vol/Liq Ratio (x)", 5, 50, 1],
+          ["narrativeScoreMin", "Min Narrative Score", 20, 80, 5],
+        ].map(([key, label, min, max, step]) => (
+          <div key={key} style={{ marginBottom: 14 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
+              <span style={{ fontSize: 10, color: "#555" }}>{label}</span>
+              <span style={{ fontSize: 11, color: "#aaa", fontWeight: 700 }}>{config[key]}</span>
+            </div>
+            <input type="range" min={min} max={max} step={step} value={config[key]}
+              onChange={e => updateConfig(key, e.target.value)} style={{ width: "100%" }} />
+          </div>
+        ))}
+      </div>
+
+      <div style={{ marginTop: 8, padding: 12, background: "#f59e0b11", border: "1px solid #f59e0b22", borderRadius: 10 }}>
+        <div style={{ fontSize: 10, color: "#f59e0b", fontWeight: 700, marginBottom: 4 }}>⚠ DISCLAIMER</div>
+        <div style={{ fontSize: 10, color: "#555", lineHeight: 1.6 }}>
+          This is a simulation dashboard. Connect real APIs (Helius, Jupiter, Solscan) and wallet signing to enable live trading. Never risk capital you cannot afford to lose.
+        </div>
+      </div>
+    </div>
+  )}
+
+  {/* Bottom padding */}
+  <div style={{ height: 20 }} />
+</div>
+```
+
+);
+}
